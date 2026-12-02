@@ -235,6 +235,15 @@ class AtomDiffusion(Module):
         self.x0_hook = None
         self.alignment_weights = None
 
+        # Optional CG-aligned start (both None = stock behaviour: start from pure noise at sigma_max), set by
+        # boltz.colvars.cg_sample.CGSampler:
+        #   start_sigma: start the reverse process at the first step of the schedule with sigma <= start_sigma (Angstrom).
+        #                From then on `num_sampling_steps` means the steps REMAINING after that cut.
+        #   init_coords_hook(shape, feats) -> (n_atoms or batch, n_atoms, 3) coordinates x_ref; the start state is
+        #                x_ref + sigma_start * eps instead of sigma_start * eps.
+        self.start_sigma = None
+        self.init_coords_hook = None
+
         self.token_s = score_model_args["token_s"]
         self.register_buffer("zero", torch.tensor(0.0), persistent=False)
 
@@ -386,6 +395,11 @@ class AtomDiffusion(Module):
 
         # get the schedule, which is returned as (sigma, gamma) tuple, and pair up with the next sigma and gamma
         sigmas = self.sample_schedule(num_sampling_steps)
+        if self.start_sigma is not None:
+            # CG-aligned start: keep only the steps with sigma <= start_sigma; the step sizes are those of the full grid
+            first = int((sigmas <= self.start_sigma).nonzero()[0])
+            sigmas = sigmas[first:]
+            num_sampling_steps = num_sampling_steps - first
         gammas = torch.where(sigmas > self.gamma_min, self.gamma_0, 1e-6)
         sigmas_and_gammas = list(zip(sigmas[:-1], sigmas[1:], gammas[1:]))
         if self.training and self.step_scale_random is not None:
@@ -396,6 +410,9 @@ class AtomDiffusion(Module):
         # atom position is noise at the beginning
         init_sigma = sigmas[0]
         atom_coords = init_sigma * torch.randn(shape, device=self.device)
+        if self.init_coords_hook is not None:
+            x_ref = self.init_coords_hook(shape, network_condition_kwargs["feats"])
+            atom_coords = atom_coords + x_ref.to(atom_coords.device, atom_coords.dtype).expand(shape)
         token_repr = None
         atom_coords_denoised = None
 

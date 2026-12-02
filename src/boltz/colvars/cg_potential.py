@@ -183,6 +183,21 @@ def resolve_cg_map(
     return (W / W.sum(dim=1, keepdim=True)).float()
 
 
+def bead_scale(W: torch.Tensor, n_ref: float) -> torch.Tensor:
+    """Per-bead gain ``s_k = n_eff_k / n_ref`` from the resolved ``(n_beads, n_atoms)`` row-normalised weight matrix,
+    with ``n_eff_k = 1 / sum_i W_ki**2`` (the plain atom count for equal weights).
+
+    A bead centre is ``c_k = sum_i W_ki x_i``, so the guidance gradient on atom i is ``sum_k W_ki r_k / sigma_k**2`` and a
+    bead of n atoms moves its centre by only ``w r / (sigma**2 n)``: the pull depends on the bead size (a single-atom
+    bead is pulled 11 times harder than an 11-atom bead and 36 times harder than IP6). Multiplying bead k's term by
+    ``s_k`` makes every bead centre move by ``w r / (sigma**2 n_ref)`` whatever its size.
+    """
+    if not n_ref > 0:
+        raise ValueError("bead_gain_n_ref must be > 0")
+    n_eff = 1.0 / (W.double() ** 2).sum(dim=1)
+    return (n_eff / float(n_ref)).float()
+
+
 class CGPotential(BayesianPotential):
     """Gaussian / harmonic CG bead likelihood. One instance per Boltz input.
 
@@ -195,6 +210,9 @@ class CGPotential(BayesianPotential):
         chain_ids: ``{chain name: Boltz asym_id}`` for beads that name chains.
         align_subset: optional bool mask over beads used for the rigid-body fit
             (default: all beads).
+        bead_gain_n_ref: ``None`` (default) keeps the plain gradient. A number ``n_ref`` multiplies each bead's
+            GUIDANCE gradient by ``n_eff / n_ref`` (see :func:`bead_scale`) so beads of different sizes pull alike;
+            the energy used for the resampling weights is not changed. One global value for all beads (5 works).
         parameters: the usual potential parameters (schedules, ``fk_lambda``,
             ...). ``cg_sample`` builds these; see ``cg_potential_parameters``.
     """
@@ -208,8 +226,12 @@ class CGPotential(BayesianPotential):
         chain_ids: Optional[dict] = None,
         align_subset=None,
         parameters: Optional[dict] = None,
+        bead_gain_n_ref: Optional[float] = None,
     ):
         super().__init__(parameters)
+        if bead_gain_n_ref is not None and not bead_gain_n_ref > 0:
+            raise ValueError("bead_gain_n_ref must be > 0 (or None)")
+        self.bead_gain_n_ref = None if bead_gain_n_ref is None else float(bead_gain_n_ref)
         n = len(cg_map)
         target = np.asarray(target, dtype=np.float32)
         if target.shape != (n, 3):
@@ -270,16 +292,32 @@ class CGPotential(BayesianPotential):
                 aligned = weighted_rigid_align(t, pred.detach(), torch.ones_like(mask), mask)
             return pred - aligned
 
-    def compute_function(self, value, *args, negation_mask=None, compute_derivative=False):
+    def bead_energy(self, value):
+        """Per-bead energy ``(batch, n_beads)`` from the bead residuals."""
         sigma = self._sigma.to(value.device)
         d2 = (value**2).sum(dim=-1)  # (batch, n_beads)
         if self.allowed > 0:
             d = torch.sqrt(d2 + 1e-12)
             excess = torch.clamp(d - self.allowed, min=0.0)
-            e = 0.5 * (excess / sigma) ** 2
-        else:
-            e = 0.5 * d2 / sigma**2
-        return e.sum(dim=-1)  # (batch,)
+            return 0.5 * (excess / sigma) ** 2
+        return 0.5 * d2 / sigma**2
+
+    def compute_function(self, value, *args, negation_mask=None, compute_derivative=False):
+        return self.bead_energy(value).sum(dim=-1)  # (batch,)
+
+    def compute_gradient(self, coords, feats, parameters):
+        """Guidance gradient. With ``bead_gain_n_ref`` set, bead k's energy is weighted by ``bead_scale`` (guidance
+        only; ``compute``, which feeds the resampling weights, is unchanged). Otherwise the stock gradient."""
+        if self.bead_gain_n_ref is None:
+            return super().compute_gradient(coords, feats, parameters)
+        self.compute_args(feats)  # resolves the weight matrix on first use
+        s = bead_scale(self._W, self.bead_gain_n_ref).to(coords.device)
+        with torch.set_grad_enabled(True):
+            x = coords.detach().clone().requires_grad_(True)
+            e = self.bead_energy(self.compute_variable(x, None))  # (batch, n_beads)
+            energy = (e * s).sum(dim=-1) / parameters["fk_lambda"]
+            energy.sum().backward()
+        return x.grad
 
     def bead_rmsd(self, coords, feats) -> torch.Tensor:
         """Per-sample bead RMSD (Angstrom) after alignment; for reporting."""

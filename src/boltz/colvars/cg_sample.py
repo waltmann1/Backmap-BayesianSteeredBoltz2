@@ -35,6 +35,7 @@ import yaml
 from pytorch_lightning import Trainer, seed_everything
 from rdkit import Chem
 
+from boltz.colvars import cg_init
 from boltz.colvars.cg_fixed import FixedAtoms, apply_transform  # noqa: F401  (apply_transform re-exported)
 from boltz.colvars.cg_potential import CGMap, CGPotential, cg_potential_parameters
 from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
@@ -247,6 +248,12 @@ class CGSampler:
         # fixed ("halo") atoms
         fixed: Optional[FixedAtoms] = None,
         fixed_template: bool = True,
+        # CG-aligned start, per-bead gain, late VDW (defaults = the settings that worked in the pentamer / dimer tests;
+        # pass None to switch each one off and get the plain behaviour)
+        start_noise: Optional[float] = cg_init.DEFAULT_START_NOISE,
+        bead_gain_n_ref: Optional[float] = 5.0,
+        vdw_late_steps: Optional[int] = 10,
+        vdw_weight: float = 1.0,
         # sampling
         recycling_steps: int = 3,
         sampling_steps: int = 200,
@@ -284,7 +291,22 @@ class CGSampler:
         positions while the other chains are sampled; the CG map should include the fixed chains' beads. With
         ``fixed_template=True`` (default) the fixed atoms are also given to the trunk as a non-forced template,
         which needs ``inputs`` as a dict. See ``boltz.colvars.cg_fixed``. Physical potentials (e.g. Boltz's
-        VDWOverlap) are not used unless passed in ``extra_potentials``; see the README for what we learned.
+        VDWOverlap) are only used in the last ``vdw_late_steps`` guided steps (see below), or if passed in
+        ``extra_potentials``; see the README for what we learned.
+
+        ``start_noise`` (Angstrom, default 125; ``None`` = stock pure-noise start at sigma_max): the reverse process
+        starts at that noise level from the CG-aligned state of :mod:`boltz.colvars.cg_init`, so the chain
+        assignment is the one of the CG model and only about 119 of 200 steps run. ``sampling_steps`` is still the
+        length of the FULL schedule. 125 is safe for any map; 60 is enough when every residue is in a bead; below
+        100 with unmapped residues a warning is raised.
+
+        ``bead_gain_n_ref`` (default 5, ``None`` = plain gradient): every bead's guidance pull is scaled by
+        ``n_eff / n_ref`` so that 1-atom beads, 11-atom beads and a 36-atom ligand pull alike (see
+        :func:`boltz.colvars.cg_potential.bead_scale`).
+
+        ``vdw_late_steps`` (default 10, ``None`` = no VDW): Boltz's VDWOverlap term with weight ``vdw_weight`` acts in the last
+        N guided steps of the run (the final step is never guided), a count that does not depend on the run length. It
+        clears the small overlaps (IP6 against the protein, rings against a fixed halo) without touching the fit.
         """
         if schedules:
             bad = set(schedules) - set(SCHEDULE_KNOBS)
@@ -386,6 +408,24 @@ class CGSampler:
         # overrides never persist into the next call
         for k, v in {**self._base_diffusion, **diffusion}.items():
             setattr(sm, k, v)
+        # steps that actually run (start_noise cuts the schedule), and the late-VDW potential counted from the end of them
+        n_run = cg_init.steps_remaining(sm.sample_schedule(sampling_steps), sampling_steps, start_noise)
+        vdw_pots = []
+        if vdw_late_steps is not None:
+            from boltz.model.potentials.potentials import VDWOverlapPotential, get_potentials
+            from boltz.model.potentials.schedules import PiecewiseStepFunction
+
+            stock = get_potentials(
+                {"fk_steering": True, "physical_guidance_update": True,
+                 "contact_guidance_update": False, "colvars_guidance_update": False},
+                boltz2=True,
+            )
+            vdw_pots = [p for p in stock if isinstance(p, VDWOverlapPotential)]
+            thr = cg_init.late_steps_threshold(vdw_late_steps, n_run)
+            for p in vdw_pots:
+                p.parameters["guidance_weight"] = PiecewiseStepFunction(
+                    thresholds=[thr], values=[float(vdw_weight), 0.0]
+                )
         model.predict_args = {
             "recycling_steps": recycling_steps,
             "sampling_steps": sampling_steps,
@@ -421,9 +461,10 @@ class CGSampler:
             chain_ids=chain_ids,
             align_subset=align_subset,
             parameters=cg_potential_parameters(steering, **(schedules or {})),
+            bead_gain_n_ref=bead_gain_n_ref,
         )
         # CGPotential last (visdiff's write_colvar expects the Bayesian one last)
-        steering["potentials"] = [*extra_potentials, cg_pot]
+        steering["potentials"] = [*extra_potentials, *vdw_pots, cg_pot]
         model.steering_args = steering
 
         # --- run ----------------------------------------------------------------
@@ -457,6 +498,11 @@ class CGSampler:
         if fixed is not None:
             sm.x0_hook = fixed.make_x0_hook(chain_ids)
             sm.alignment_weights = fixed.make_alignment_weights(chain_ids)
+        if start_noise is not None:
+            if not start_noise > 0:
+                raise ValueError("start_noise must be > 0 (Angstrom) or None")
+            sm.start_sigma = float(start_noise)
+            sm.init_coords_hook = cg_init.make_init_coords_hook(cg_pot, fixed, chain_ids, start_noise)
         try:
             # The sampler writes scratch tensors (atom_coords.pt, argsort.pt,
             # resample_weights.pt) into the *current directory*; keep them with
@@ -469,6 +515,8 @@ class CGSampler:
             model.steering_args = asdict(BoltzSteeringParams())
             sm.x0_hook = None
             sm.alignment_weights = None
+            sm.start_sigma = None
+            sm.init_coords_hook = None
 
         return self._collect(results_dir, record.id, cg_map, target, output_format, fixed)
 
