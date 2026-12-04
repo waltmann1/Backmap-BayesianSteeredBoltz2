@@ -306,7 +306,10 @@ class CGSampler:
 
         ``vdw_late_steps`` (default 10, ``None`` = no VDW): Boltz's VDWOverlap term with weight ``vdw_weight`` acts in the last
         N guided steps of the run (the final step is never guided), a count that does not depend on the run length. It
-        clears the small overlaps (IP6 against the protein, rings against a fixed halo) without touching the fit.
+        clears the small overlaps (IP6 against the protein, rings against a fixed halo) without touching the fit. The term is
+        :class:`boltz.colvars.cg_vdw.CGVDWOverlapPotential`: unlike Boltz's, which only sees pairs of different chains, it also acts
+        WITHIN a chain (neighbouring nucleotides, a ring against the next residue, atoms of one ligand), excluding atoms up to three
+        bonds apart as MD does.
         """
         if schedules:
             bad = set(schedules) - set(SCHEDULE_KNOBS)
@@ -410,22 +413,9 @@ class CGSampler:
             setattr(sm, k, v)
         # steps that actually run (start_noise cuts the schedule), and the late-VDW potential counted from the end of them
         n_run = cg_init.steps_remaining(sm.sample_schedule(sampling_steps), sampling_steps, start_noise)
-        vdw_pots = []
-        if vdw_late_steps is not None:
-            from boltz.model.potentials.potentials import VDWOverlapPotential, get_potentials
-            from boltz.model.potentials.schedules import PiecewiseStepFunction
+        from boltz.colvars.cg_vdw import late_vdw_potentials
 
-            stock = get_potentials(
-                {"fk_steering": True, "physical_guidance_update": True,
-                 "contact_guidance_update": False, "colvars_guidance_update": False},
-                boltz2=True,
-            )
-            vdw_pots = [p for p in stock if isinstance(p, VDWOverlapPotential)]
-            thr = cg_init.late_steps_threshold(vdw_late_steps, n_run)
-            for p in vdw_pots:
-                p.parameters["guidance_weight"] = PiecewiseStepFunction(
-                    thresholds=[thr], values=[float(vdw_weight), 0.0]
-                )
+        vdw_pots = late_vdw_potentials(vdw_late_steps, n_run, vdw_weight, mol_dir)
         model.predict_args = {
             "recycling_steps": recycling_steps,
             "sampling_steps": sampling_steps,
