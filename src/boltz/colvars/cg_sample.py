@@ -81,6 +81,9 @@ class CGSampleResult:
     # positions ({"rotation", "center_from", "center_to", "rmsd"}); ``apply_transform(xyz, tf)`` puts sampled
     # coordinates into the known frame
     fixed_transform: list = field(default_factory=list)
+    # identical copies assigned to other slots than their own and relabelled at the end: per group (chain names, (n_samples, n_copies) array
+    # whose entry [b, i] is the slot copy i was assigned to in sample b; a row equal to arange means nothing moved)
+    copy_assignment: list = field(default_factory=list)
 
 
 def _kabsch_rmsd(fixed: np.ndarray, moving: np.ndarray) -> float:
@@ -254,6 +257,8 @@ class CGSampler:
         bead_gain_n_ref: Optional[float] = 5.0,
         vdw_late_steps: Optional[int] = 10,
         vdw_weight: float = 1.0,
+        # identical copies (ligands) are interchangeable in the likelihood; None = tied to their own labels
+        permute_copies: Optional[Sequence[str]] = ("ligand",),
         # sampling
         recycling_steps: int = 3,
         sampling_steps: int = 200,
@@ -303,6 +308,13 @@ class CGSampler:
         ``bead_gain_n_ref`` (default 5, ``None`` = plain gradient): every bead's guidance pull is scaled by
         ``n_eff / n_ref`` so that 1-atom beads, 11-atom beads and a 36-atom ligand pull alike (see
         :func:`boltz.colvars.cg_potential.bead_scale`).
+
+        ``permute_copies`` (default ``("ligand",)``, ``None`` = off): identical, interchangeable copies are assigned to the CG targets by distance at
+        every guidance call instead of by label, and relabelled at the end (see :mod:`boltz.colvars.cg_assign`). Copies are chains with the
+        same type and sequence (polymers) or the same CCD code / canonical SMILES (ligands), however the input declares them; the entries
+        are the entity types that may be grouped (``"ligand"``, ``"protein"``, ``"rna"``, ``"dna"``). Fixed chains and copies with different bead
+        layouts are never grouped. It turns two identical ligands that the denoiser put in each other's pockets into a relabelling instead of a
+        20-30 Angstrom pull that tore the run apart.
 
         ``vdw_late_steps`` (default 10, ``None`` = no VDW): Boltz's VDWOverlap term with weight ``vdw_weight`` acts in the last
         N guided steps of the run (the final step is never guided), a count that does not depend on the run length. It
@@ -443,6 +455,13 @@ class CGSampler:
             path_record=processed_dir / "records" / f"{data_path.stem}.json",
             path_structure=processed_dir / "structures" / f"{data_path.stem}.npz",
         )
+        copy_groups = []
+        if permute_copies:
+            from boltz.colvars.cg_assign import find_copy_groups
+
+            copy_groups = find_copy_groups(
+                inputs, cg_map, types=tuple(permute_copies), fixed_chains=fixed.chains if fixed is not None else ()
+            )
         cg_pot = CGPotential(
             cg_map,
             target,
@@ -452,6 +471,7 @@ class CGSampler:
             align_subset=align_subset,
             parameters=cg_potential_parameters(steering, **(schedules or {})),
             bead_gain_n_ref=bead_gain_n_ref,
+            copy_groups=copy_groups,
         )
         # CGPotential last (visdiff's write_colvar expects the Bayesian one last)
         steering["potentials"] = [*extra_potentials, *vdw_pots, cg_pot]
@@ -488,6 +508,11 @@ class CGSampler:
         if fixed is not None:
             sm.x0_hook = fixed.make_x0_hook(chain_ids)
             sm.alignment_weights = fixed.make_alignment_weights(chain_ids)
+        final_hook = None
+        if copy_groups:
+            from boltz.colvars.cg_assign import make_final_hook
+
+            final_hook = sm.final_hook = make_final_hook(cg_pot, chain_ids)
         if start_noise is not None:
             if not start_noise > 0:
                 raise ValueError("start_noise must be > 0 (Angstrom) or None")
@@ -507,8 +532,12 @@ class CGSampler:
             sm.alignment_weights = None
             sm.start_sigma = None
             sm.init_coords_hook = None
+            sm.final_hook = None
 
-        return self._collect(results_dir, record.id, cg_map, target, output_format, fixed)
+        res = self._collect(results_dir, record.id, cg_map, target, output_format, fixed)
+        if final_hook is not None:
+            res.copy_assignment = list(final_hook.last)
+        return res
 
     @staticmethod
     def _collect(results_dir, rec_id, cg_map, target, output_format, fixed=None) -> CGSampleResult:

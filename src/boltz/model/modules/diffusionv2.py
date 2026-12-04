@@ -243,6 +243,9 @@ class AtomDiffusion(Module):
         #                x_ref + sigma_start * eps instead of sigma_start * eps.
         self.start_sigma = None
         self.init_coords_hook = None
+        #   final_hook(coords, token_repr, feats) -> (coords, token_repr): applied to the finished sample(s) before they are returned (the
+        #   confidence head and the writer then see its output); CGSampler uses it to relabel interchangeable identical copies
+        self.final_hook = None
 
         self.token_s = score_model_args["token_s"]
         self.register_buffer("zero", torch.tensor(0.0), persistent=False)
@@ -726,7 +729,9 @@ class AtomDiffusion(Module):
             torch.save(resample_weights,"resample_weights.pt")
             torch.save(argsort,"argsort.pt")
 
-        
+        if self.final_hook is not None:
+            atom_coords_trim, token_repr_trim = self.final_hook(atom_coords_trim, token_repr_trim, network_condition_kwargs["feats"])
+
         return dict(sample_atom_coords=atom_coords_trim, diff_token_repr=token_repr_trim)
 
     def loss_weight(self, sigma):

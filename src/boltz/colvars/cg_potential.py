@@ -25,6 +25,7 @@ from typing import Optional, Sequence, Union
 import numpy as np
 import torch
 
+from boltz.colvars import cg_assign
 from boltz.colvars.colvars import BayesianPotential
 from boltz.model.loss.diffusionv2 import weighted_rigid_align
 
@@ -213,6 +214,9 @@ class CGPotential(BayesianPotential):
         bead_gain_n_ref: ``None`` (default) keeps the plain gradient. A number ``n_ref`` multiplies each bead's
             GUIDANCE gradient by ``n_eff / n_ref`` (see :func:`bead_scale`) so beads of different sizes pull alike;
             the energy used for the resampling weights is not changed. One global value for all beads (5 works).
+        copy_groups: optional list of :class:`boltz.colvars.cg_assign.CopyGroup` (identical, interchangeable copies). With it every residual is
+            computed against the target slots the copies are NEAREST to (Hungarian assignment at every call) instead of their own; see
+            :mod:`boltz.colvars.cg_assign`. ``None`` (default): the plain labelled targets.
         parameters: the usual potential parameters (schedules, ``fk_lambda``,
             ...). ``cg_sample`` builds these; see ``cg_potential_parameters``.
     """
@@ -227,6 +231,7 @@ class CGPotential(BayesianPotential):
         align_subset=None,
         parameters: Optional[dict] = None,
         bead_gain_n_ref: Optional[float] = None,
+        copy_groups=None,
     ):
         super().__init__(parameters)
         if bead_gain_n_ref is not None and not bead_gain_n_ref > 0:
@@ -256,6 +261,8 @@ class CGPotential(BayesianPotential):
         self._W = None  # resolved lazily from feats on first use
         self._n_atoms = None
         self._dev_cache = {}
+        self.copy_groups = list(copy_groups or [])
+        self._bead_ix = [torch.as_tensor(g.beads) for g in self.copy_groups]
 
     def compute_args(self, feats, *args, **kwargs):
         if self._W is None:
@@ -281,16 +288,27 @@ class CGPotential(BayesianPotential):
 
     def compute_variable(self, coords, index, compute_gradient=False):
         """Bead residuals ``(batch, n_beads, 3)``: sample beads minus the
-        target rigidly aligned onto them (rotation held constant)."""
+        target rigidly aligned onto them (rotation held constant). With ``copy_groups`` the target of each identical copy is the slot it is
+        nearest to (see :mod:`boltz.colvars.cg_assign`)."""
         W, target, _, align = self._on(coords.device)
         with torch.autocast(device_type=coords.device.type, enabled=False):
             pred = torch.einsum("kn,bnd->bkd", W, coords.float())
             batch = pred.shape[0]
             with torch.no_grad():
-                t = target.unsqueeze(0).expand(batch, -1, -1)
-                mask = align.float().unsqueeze(0).expand(batch, -1)
-                aligned = weighted_rigid_align(t, pred.detach(), torch.ones_like(mask), mask)
+                if self.copy_groups:
+                    aligned, _ = cg_assign.assign_target(pred.detach(), target, align, self.copy_groups, self._bead_ix)
+                else:
+                    t = target.unsqueeze(0).expand(batch, -1, -1)
+                    mask = align.float().unsqueeze(0).expand(batch, -1)
+                    aligned = weighted_rigid_align(t, pred.detach(), torch.ones_like(mask), mask)
             return pred - aligned
+
+    def final_permutations(self, coords):
+        """The assignment of the identical copies of finished sample(s) ``coords`` (batch, n_atoms, 3): one ``(batch, n_copies)`` array per group."""
+        W, target, _, align = self._on(coords.device)
+        with torch.no_grad():
+            pred = torch.einsum("kn,bnd->bkd", W, coords.float())
+            return cg_assign.assign_target(pred, target, align, self.copy_groups, self._bead_ix)[1]
 
     def bead_energy(self, value):
         """Per-bead energy ``(batch, n_beads)`` from the bead residuals."""

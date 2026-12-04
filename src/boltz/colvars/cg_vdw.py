@@ -2,8 +2,7 @@
 
 Boltz's ``VDWOverlapPotential`` keeps only pairs of atoms of different, unconnected chains: its connectivity matrix starts as the identity, so
 atoms of one chain never see each other. Backmapping needs them to: neighbouring nucleotides that overlap, a ring against the next residue, a
-loop folded onto itself, the atoms of one ligand. (Measured: the RNA runs kept ~hundreds of heavy-atom pairs below 2 A beyond 3 bonds; the
-CA pentamer 42 pairs; the same-chain term brought both to zero without touching the bead fit; on DNA, which has none, the output was identical.)
+loop folded onto itself, the atoms of one ligand. (Measured, heavy-atom pairs closer than 2 A and more than 3 bonds apart: four RNA runs with the stock late VDW had 9-62, four CA pentamer runs 4-7; with the same-chain term both were 0, with the bead fit unchanged within the run-to-run noise; DNA, which had none, gave identical output.)
 
 :class:`CGVDWOverlapPotential` is the stock term with one change: pairs inside a chain are kept unless the two atoms are at most
 three bonds apart (MD-style 1-2 / 1-3 / 1-4 exclusions, see :mod:`boltz.colvars.cg_topology`). Pairs between chains are exactly the stock
